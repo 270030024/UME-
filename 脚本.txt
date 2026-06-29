@@ -1,0 +1,1064 @@
+// ==UserScript==
+// @name         资产表单批量填写
+// @namespace    http://tampermonkey.net/
+// @version      1.1
+// @description  点击"批量添加"按钮弹出管理面板，支持CSV导入/开始/停止/重置，自动填表→添加→确定循环
+// @author       You
+// @match        *://*/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    /* ============================
+     *  配置区
+     * ============================ */
+
+    // 字段名 → 中文标签
+    const FIELD_LABELS = {
+        inventoryunittype: '资产大类',
+        vendorunitfamilytype: '硬件单元类型族',
+        vendorunittypename: '硬件单元类型名',
+        serialnumber: '硬件单元串号',
+        unitposition: '资产位置',
+        vendorname: '厂商名称',
+        dateofmanufacture: '生产日期',
+        dateoflastrepair: '最近服务日期',
+        manufacturerdata: '厂商数据',
+        versionnumber: '硬件单元版本号',
+        netype: '归属设备的类型',
+        neid: '网元ID',
+        subnetworkid: '子网ID',
+        packsilkscreen: '单板丝印名称',
+        packfunction: '单板功能名称',
+        subcardinfo: '子卡信息',
+        productcode: '物料代码',
+        moid: '对象标识',
+    };
+
+    // 下拉选择字段及其可选值
+    const SELECT_FIELDS = {
+        inventoryunittype: ['antenna', 'rack', 'RRU', 'tma', 'subrack', 'pack', 'accessory', 'shelf'],
+        netype: ['SDR', 'ITBBU', 'BSC', 'RNC', 'MRNC'],
+    };
+
+    // 日期字段
+    const DATE_FIELDS = ['dateofmanufacture', 'dateoflastrepair'];
+
+    // srcObj 默认值（从 formsettings.srcObj 获取）
+    const DEFAULT_SRC_OBJ = { vendorname: 'ZTE', netype: 'ITBBU' };
+
+    /* ============================
+     *  状态管理
+     * ============================ */
+    let rows = [];       // CSV 解析后的数据数组
+    let currentIdx = 0;  // 当前处理到第几条
+    let isRunning = false;
+    let stopRequested = false;
+
+    // 从 localStorage 恢复进度
+    try {
+        const saved = JSON.parse(localStorage.getItem('batchFillState') || '{}');
+        rows = saved.rows || [];
+        currentIdx = saved.idx || 0;
+    } catch (e) { /* ignore */ }
+
+    function saveState() {
+        localStorage.setItem('batchFillState', JSON.stringify({ rows, idx: currentIdx }));
+    }
+
+    /* ============================
+     *  工具函数
+     * ============================ */
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    /** 获取表单所在的 document（支持 iframe） */
+    function getFormDocument() {
+        // 先检查当前页面
+        if (document.querySelector('[name="serialnumber"], [name="inventoryunittype"], form')) {
+            return document;
+        }
+        // 检查 iframe
+        const iframes = document.querySelectorAll('iframe');
+        for (const iframe of iframes) {
+            try {
+                const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
+                if (iframeDoc && (iframeDoc.querySelector('[name="serialnumber"]') || iframeDoc.querySelector('form'))) {
+                    return iframeDoc;
+                }
+            } catch (e) { /* 跨域忽略 */ }
+        }
+        return document;
+    }
+
+    /** 顶部提示条 */
+    function showToast(msg, duration = 3000) {
+        const el = document.createElement('div');
+        el.textContent = msg;
+        Object.assign(el.style, {
+            position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)',
+            background: '#333', color: '#fff', padding: '12px 28px', borderRadius: '8px',
+            fontSize: '14px', zIndex: '2147483647', boxShadow: '0 4px 12px rgba(0,0,0,.3)',
+            transition: 'opacity .5s', opacity: '1', whiteSpace: 'nowrap',
+        });
+        document.body.appendChild(el);
+        setTimeout(() => {
+            el.style.opacity = '0';
+            setTimeout(() => el.remove(), 500);
+        }, duration);
+    }
+
+    /** 高亮闪烁已填写的字段 */
+    function flashField(el) {
+        if (!el) return;
+        const orig = el.style.borderColor;
+        el.style.borderColor = '#10b981';
+        el.style.boxShadow = '0 0 0 3px rgba(16,185,129,.3)';
+        setTimeout(() => { el.style.borderColor = orig; el.style.boxShadow = 'none'; }, 2000);
+    }
+
+    /* ============================
+     *  页面按钮查找（在主页面 document 中查找）
+     * ============================ */
+    function findPageButton(text, exact = true) {
+        const panel = document.getElementById('bf-panel');
+        // 先搜索主页面
+        const candidates = document.querySelectorAll('button, .plx-btn, a, [type="submit"]');
+        for (const btn of candidates) {
+            if (panel && panel.contains(btn)) continue;
+            if (btn.offsetParent === null) continue; // 跳过隐藏元素
+            if (exact ? btn.textContent.trim() === text : btn.textContent.includes(text)) return btn;
+        }
+        // 再搜索 iframe
+        const iframes = document.querySelectorAll('iframe');
+        for (const iframe of iframes) {
+            try {
+                const iframeDoc = iframe.contentDocument;
+                if (!iframeDoc) continue;
+                const iBtns = iframeDoc.querySelectorAll('button, .plx-btn, a, [type="submit"]');
+                for (const btn of iBtns) {
+                    if (exact ? btn.textContent.trim() === text : btn.textContent.includes(text)) return btn;
+                }
+            } catch (e) { /* 跨域忽略 */ }
+        }
+        return null;
+    }
+
+    /* ============================
+     *  表单填写核心
+     * ============================ */
+
+    /** 模拟 React/Angular 受控组件的输入 */
+    function simulateInput(el, val) {
+        const doc = el.ownerDocument;
+        const win = doc.defaultView;
+
+        el.focus();
+        el.dispatchEvent(new (win?.FocusEvent || FocusEvent)('focus', { bubbles: true }));
+
+        const proto = el.tagName === 'TEXTAREA'
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+
+        el.dispatchEvent(new (win?.Event || Event)('input', { bubbles: true }));
+        el.dispatchEvent(new (win?.Event || Event)('change', { bubbles: true }));
+        el.dispatchEvent(new (win?.KeyboardEvent || KeyboardEvent)('keyup', { bubbles: true }));
+    }
+
+    /** 原生 select 下拉选择 */
+    function selectNativeOption(el, val) {
+        if (!el || el.tagName !== 'SELECT') return false;
+        const opt = Array.from(el.options).find(
+            (o) => o.value === val || o.textContent.trim() === val
+        );
+        if (opt) {
+            el.value = opt.value;
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+        }
+        return false;
+    }
+
+    /** 自定义下拉组件选择（PLX/Element 等） */
+    function selectCustomOption(val, doc) {
+        const selectors = [
+            '.plx-select-option', '.plx-option',
+            '.el-select-dropdown__item', '.el-select-dropdown__list li',
+            '[class*="select"] li', '[class*="option"]',
+            '[class*="dropdown"] li', 'li[role="option"]',
+            '[class*="item"]',
+        ];
+        for (const sel of selectors) {
+            for (const item of doc.querySelectorAll(sel)) {
+                const txt = item.textContent.trim();
+                if (txt === val || item.getAttribute('value') === val || item.getAttribute('label') === val) {
+                    item.click();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 通过 name 属性查找表单元素 */
+    function findByFieldName(fieldName, doc) {
+        return doc.querySelector(`[name="${fieldName}"]`);
+    }
+
+    /** 通过中文标签文本查找关联的表单元素 */
+    function findByLabel(labelText, doc) {
+        const all = doc.querySelectorAll('label, span, div, td, th, [class*="label"]');
+        for (const el of all) {
+            // 只匹配叶子文本节点（避免匹配到包含子元素的大容器）
+            const directText = Array.from(el.childNodes)
+                .filter(n => n.nodeType === 3)
+                .map(n => n.textContent.trim())
+                .join('');
+            const elText = (directText || el.textContent).trim().replace(/[:：*\s]/g, '');
+            if (elText === labelText) {
+                let container = el;
+                for (let i = 0; i < 8 && container; i++) {
+                    const input = container.querySelector(
+                        'input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select'
+                    );
+                    if (input && input.offsetParent !== null) return input;
+                    container = container.parentElement;
+                }
+                // 也尝试查找同级/下级 plx-input 等自定义组件内的 input
+                for (let i = 0; i < 8 && el; i++) {
+                    const custom = el.closest('[class*="form-group"], [class*="form-item"], [class*="row"], tr');
+                    if (custom) {
+                        const input = custom.querySelector('input:not([type=hidden]), .plx-input input, input');
+                        if (input) return input;
+                    }
+                    container = el.parentElement;
+                    if (!container) break;
+                    el = container;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 处理下拉字段的填写 */
+    async function fillSelectField(el, value, doc) {
+        if (el.tagName === 'SELECT') {
+            selectNativeOption(el, value);
+        } else {
+            // 自定义下拉：先点击打开，再选选项
+            el.click();
+            await sleep(400);
+            const selected = selectCustomOption(value, doc);
+            if (!selected) {
+                // 尝试用 value 匹配 label
+                selectCustomOption(value, doc);
+            }
+            // 点击空白处关闭下拉
+            await sleep(200);
+        }
+        flashField(el);
+    }
+
+    /** 格式化日期为 yyyy-MM-dd */
+    function normalizeDate(value) {
+        var m = String(value).match(/(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
+        if (m) {
+            return m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0');
+        }
+        return value;
+    }
+
+    /** 处理日期字段的填写 */
+    function fillDateField(el, value) {
+        var formatted = normalizeDate(value);
+        console.log('[批量填写] 日期: "' + value + '" -> "' + formatted + '"');
+
+        // 聚焦并清空
+        el.focus();
+        el.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+
+        var proto = HTMLInputElement.prototype;
+        var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+
+        // 清空
+        setter.call(el, '');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+
+        // 设置格式化后的日期
+        setter.call(el, formatted);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+
+        // 延迟 blur 关闭日期选择器
+        setTimeout(function () {
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.blur();
+        }, 300);
+
+        flashField(el);
+    }
+
+    /** 清空表单元素 */
+    function clearField(el) {
+        if (!el) return;
+        const proto = el.tagName === 'TEXTAREA'
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        el.focus();
+        if (setter) setter.call(el, '');
+        else el.value = '';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.blur();
+    }
+
+    /** 填写单条数据到表单 */
+    async function fillForm(data) {
+        let filledCount = 0;
+        const doc = getFormDocument();
+
+        for (const [fieldName, value] of Object.entries(data)) {
+            if (!FIELD_LABELS[fieldName]) continue;
+
+            // 优先用 name 查找
+            let el = findByFieldName(fieldName, doc);
+            // 其次用标签文本查找
+            if (!el) el = findByLabel(FIELD_LABELS[fieldName], doc);
+            if (!el) {
+                if (!value) continue; // 值为空且找不到元素，跳过
+                console.log(`[批量填写] 未找到字段: ${fieldName} (${FIELD_LABELS[fieldName]})`);
+                continue;
+            }
+
+            try {
+                // 值为空 → 清空该字段
+                if (!value) {
+                    clearField(el);
+                    filledCount++;
+                    continue;
+                }
+
+                // 下拉选择字段
+                if (SELECT_FIELDS[fieldName]) {
+                    await fillSelectField(el, value, doc);
+                    filledCount++;
+                    continue;
+                }
+
+                // 日期字段
+                if (DATE_FIELDS.includes(fieldName)) {
+                    fillDateField(el, value);
+                    filledCount++;
+                    continue;
+                }
+
+                // 普通文本字段
+                simulateInput(el, value);
+                flashField(el);
+                filledCount++;
+            } catch (e) {
+                console.warn(`[批量填写] 填写字段 ${fieldName} 出错:`, e);
+            }
+        }
+
+        // 尝试通过全局变量注入 srcObj
+        injectSrcObj(data);
+
+        return filledCount;
+    }
+
+    /** 注入 srcObj（适配框架内部数据） */
+    function injectSrcObj(data) {
+        function findFormConfig(obj, depth, visited) {
+            if (depth > 10 || !obj || typeof obj !== 'object' || visited.has(obj)) return null;
+            visited.add(obj);
+            if (obj.fieldSet && obj.srcObj) return obj;
+            if (obj.formsettings?.fieldSet && obj.formsettings?.srcObj) return obj.formsettings;
+            for (const key of Object.keys(obj)) {
+                try {
+                    const result = findFormConfig(obj[key], depth + 1, visited);
+                    if (result) return result;
+                } catch (e) { /* ignore */ }
+            }
+            return null;
+        }
+
+        // 在主页面和 iframe 的 window 中搜索
+        const windows = [document.defaultView];
+        document.querySelectorAll('iframe').forEach(iframe => {
+            try { if (iframe.contentWindow) windows.push(iframe.contentWindow); } catch (e) { }
+        });
+
+        for (const win of windows) {
+            if (!win) continue;
+            for (const key of Object.keys(win)) {
+                try {
+                    const val = win[key];
+                    if (val && typeof val === 'object') {
+                        const config = findFormConfig(val, 0, new Set());
+                        if (config?.srcObj) {
+                            for (const [k, v] of Object.entries(data)) {
+                                if (v && FIELD_LABELS[k]) config.srcObj[k] = v;
+                            }
+                        }
+                    }
+                } catch (e) { /* ignore */ }
+            }
+        }
+    }
+
+    /* ============================
+     *  CSV 解析
+     * ============================ */
+
+    /** 导出当前数据为 CSV */
+    function exportCSV() {
+        if (!rows.length) {
+            showToast('无数据可导出');
+            return;
+        }
+
+        const allFields = [];
+        for (const row of rows) {
+            for (const key of Object.keys(row)) {
+                if (!allFields.includes(key)) allFields.push(key);
+            }
+        }
+
+        const headers = allFields.map((k) => FIELD_LABELS[k] || k);
+        const lines = [headers.join(',')];
+
+        for (const row of rows) {
+            const cells = allFields.map((k) => {
+                const v = row[k] || '';
+                if (v.includes(',') || v.includes('"') || v.includes('\n')) {
+                    return '"' + v.replace(/"/g, '""') + '"';
+                }
+                return v;
+            });
+            lines.push(cells.join(','));
+        }
+
+        const csvContent = '\uFEFF' + lines.join('\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `批量数据_${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('已导出 CSV');
+    }
+
+    /** 下载 CSV 模板 */
+    function downloadTemplate() {
+        const headers = Object.values(FIELD_LABELS);
+        const csvContent = '\uFEFF' + headers.join(',') + '\n';
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = '批量添加模板.csv';
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('模板已下载');
+    }
+
+    function parseCSV(text) {
+        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+
+        const lines = text.trim().split('\n');
+        if (lines.length < 2) return [];
+
+        function parseLine(line) {
+            const result = [];
+            let cell = '', inQuotes = false;
+            for (let i = 0; i < line.length; i++) {
+                if (line[i] === '"') {
+                    if (inQuotes && line[i + 1] === '"') { cell += '"'; i++; }
+                    else inQuotes = !inQuotes;
+                } else if (line[i] === ',' && !inQuotes) {
+                    result.push(cell.trim());
+                    cell = '';
+                } else {
+                    cell += line[i];
+                }
+            }
+            result.push(cell.trim());
+            return result;
+        }
+
+        const labelToName = {};
+        for (const [k, v] of Object.entries(FIELD_LABELS)) labelToName[v] = k;
+
+        const headers = parseLine(lines[0]).map(
+            (h) => labelToName[h.replace(/^"|"$/g, '').trim()] || h.replace(/^"|"$/g, '').trim()
+        );
+
+        const records = [];
+        for (let i = 1; i < lines.length; i++) {
+            if (!lines[i].trim()) continue;
+            const values = parseLine(lines[i]);
+            const record = {};
+            headers.forEach((h, j) => { if (values[j]) record[h] = values[j]; });
+            if (Object.keys(record).length) records.push(record);
+        }
+        return records;
+    }
+
+    /* ============================
+     *  等待表单出现
+     * ============================ */
+    async function waitForFormReady(timeout = 5000) {
+        const doc = getFormDocument();
+        const start = Date.now();
+        while (Date.now() - start < timeout) {
+            const el = doc.querySelector('[name="serialnumber"], [name="inventoryunittype"], [name="neid"]');
+            if (el) return true;
+            await sleep(300);
+        }
+        return false;
+    }
+
+    /* ============================
+     *  批量执行流程
+     * ============================ */
+    async function runBatch() {
+        if (!rows.length || currentIdx >= rows.length) {
+            showToast('无数据或已完成');
+            return;
+        }
+
+        isRunning = true;
+        stopRequested = false;
+        updateUI();
+        showLogPanel();
+        appendLog(`开始批量填写，共 ${rows.length} 条，从第 ${currentIdx + 1} 条开始`, 'info');
+        showToast(`开始批量填写 ${currentIdx + 1}/${rows.length}`);
+
+        while (currentIdx < rows.length && !stopRequested) {
+            const row = rows[currentIdx];
+            console.log(`[批量填写] ${currentIdx + 1}/${rows.length}`, row);
+            appendLog(`━━━ 第 ${currentIdx + 1}/${rows.length} 条 ━━━`, 'info');
+
+            // 1. 等待表单就绪
+            appendLog('等待表单就绪...', 'info');
+            await waitForFormReady();
+            await sleep(500);
+
+            // 2. 填写表单
+            appendLog('开始填写表单...', 'info');
+            const count = await fillForm(row);
+            console.log(`[批量填写] 已填写 ${count} 个字段`);
+            appendLog(`已填写 ${count} 个字段`, 'success');
+            await sleep(1000);
+
+            if (stopRequested) break;
+
+            // 3. 点击"确定"按钮提交表单
+            appendLog('查找"确定"按钮...', 'info');
+            const okBtn =
+                findPageButton('确定', true) ||
+                findPageButton('提交', true) ||
+                findPageButton('保存', true);
+            if (okBtn) {
+                okBtn.click();
+                console.log('[批量填写] 点击"确定"');
+                appendLog('已点击"确定"，等待提交...', 'info');
+                await sleep(2000);
+                appendLog('提交完成', 'success');
+            } else {
+                appendLog('未找到"确定"按钮，已停止', 'error');
+                showToast('未找到"确定"按钮，已停止');
+                break;
+            }
+
+            if (stopRequested) break;
+
+            // 4. 如果不是最后一条，点击"添加"按钮继续下一条
+            if (currentIdx < rows.length - 1) {
+                appendLog('查找"添加"按钮...', 'info');
+                let addBtn = null;
+                for (let retry = 0; retry < 10; retry++) {
+                    await sleep(1000);
+                    addBtn = findPageButton('添加', true) || findPageButton('添加', false);
+                    if (addBtn) break;
+                    appendLog(`等待"添加"按钮... 第${retry + 1}次`, 'warn');
+                    console.log(`[批量填写] 等待"添加"按钮... 第${retry + 1}次`);
+                }
+                if (addBtn) {
+                    addBtn.click();
+                    console.log('[批量填写] 点击"添加"');
+                    appendLog('已点击"添加"，等待新表单...', 'info');
+                    await sleep(2000);
+                    await waitForFormReady();
+                    await sleep(500);
+                } else {
+                    appendLog('未找到"添加"按钮，已停止', 'error');
+                    showToast('未找到"添加"按钮，已停止');
+                    console.log('[批量填写] 页面上所有按钮:', Array.from(document.querySelectorAll('button, .plx-btn, a')).map(b => b.textContent.trim()).join(', '));
+                    break;
+                }
+            }
+
+            currentIdx++;
+            saveState();
+            updateUI();
+            appendLog(`进度: ${currentIdx}/${rows.length} 完成`, 'success');
+            showToast(`已完成 ${currentIdx}/${rows.length}`);
+        }
+
+        isRunning = false;
+        updateUI();
+        if (currentIdx >= rows.length) {
+            appendLog(`全部完成！共处理 ${rows.length} 条数据`, 'success');
+            showToast('全部完成！');
+        } else {
+            appendLog(`已停止，进度 ${currentIdx}/${rows.length}`, 'warn');
+            showToast(`已停止 ${currentIdx}/${rows.length}`);
+        }
+    }
+
+    /* ============================
+     *  面板 UI
+     * ============================ */
+
+    // 注入样式
+    const style = document.createElement('style');
+    style.textContent = `
+        #bf-overlay {
+            position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(0,0,0,.45); z-index: 9999998; display: none;
+        }
+        #bf-overlay.show { display: block; }
+
+        #bf-panel {
+            position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            width: 620px; max-height: 80vh; background: #fff; border-radius: 12px;
+            box-shadow: 0 10px 40px rgba(0,0,0,.3); z-index: 9999999;
+            display: none; flex-direction: column; overflow: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        }
+        #bf-panel.show { display: flex; }
+
+        .bf-header {
+            padding: 14px 18px;
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            color: #fff; display: flex; justify-content: space-between; align-items: center;
+        }
+        .bf-header h3 { margin: 0; font-size: 15px; }
+        .bf-header .bf-close { cursor: pointer; font-size: 20px; opacity: .8; }
+        .bf-header .bf-close:hover { opacity: 1; }
+
+        .bf-toolbar {
+            padding: 10px 18px; background: #f8f9fa; border-bottom: 1px solid #eee;
+            display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+        }
+        .bf-toolbar button, .bf-toolbar label {
+            padding: 7px 14px; border: 1px solid #ddd; border-radius: 6px;
+            cursor: pointer; font-size: 12px; background: #fff; font-weight: 600;
+            transition: all .2s;
+        }
+        .bf-toolbar button:hover, .bf-toolbar label:hover { background: #e9ecef; }
+        .bf-toolbar .bf-btn-start {
+            background: linear-gradient(135deg, #10b981, #059669);
+            color: #fff; border: none;
+        }
+        .bf-toolbar .bf-btn-start:hover { opacity: .9; }
+        .bf-toolbar .bf-btn-stop {
+            background: linear-gradient(135deg, #ef4444, #dc2626);
+            color: #fff; border: none;
+        }
+        .bf-toolbar .bf-btn-stop:hover { opacity: .9; }
+        .bf-toolbar .bf-btn-reset { color: #ef4444; border-color: #fca5a5; }
+        .bf-status { font-size: 12px; color: #666; margin-left: auto; }
+
+        .bf-body {
+            padding: 14px 18px; overflow-y: auto; max-height: calc(80vh - 140px);
+        }
+        .bf-body .bf-empty { text-align: center; padding: 30px; color: #999; }
+        .bf-body .bf-empty p:first-child { font-size: 36px; }
+        .bf-body table {
+            width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 8px;
+        }
+        .bf-body th {
+            background: #f1f5f9; padding: 5px 6px; text-align: left;
+            border: 1px solid #e2e8f0; position: sticky; top: 0;
+        }
+        .bf-body td {
+            padding: 4px 6px; border: 1px solid #e2e8f0;
+            max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .bf-body tr.cur { background: #fef3c7 !important; font-weight: bold; }
+        .bf-body tr.done { background: #f0fdf4; color: #999; }
+
+        #bf-file-input { display: none; }
+
+        /* 后台运行日志面板 */
+        #bf-log-panel {
+            position: fixed; bottom: 30px; left: 30px; z-index: 9999997;
+            width: 380px; max-height: 320px; background: #1e1e2e; border-radius: 10px;
+            box-shadow: 0 4px 20px rgba(0,0,0,.4); display: none; flex-direction: column;
+            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+            overflow: hidden; transition: height .3s;
+        }
+        #bf-log-panel.show { display: flex; }
+        #bf-log-panel.minimized { max-height: 36px; }
+
+        .bf-log-header {
+            padding: 8px 14px; background: #313244; color: #cdd6f4;
+            display: flex; justify-content: space-between; align-items: center;
+            cursor: pointer; user-select: none; flex-shrink: 0;
+        }
+        .bf-log-header span { font-size: 12px; font-weight: 600; }
+        .bf-log-header .bf-log-actions { display: flex; gap: 8px; }
+        .bf-log-header .bf-log-actions button {
+            background: none; border: none; color: #a6adc8; cursor: pointer;
+            font-size: 14px; padding: 0; line-height: 1;
+        }
+        .bf-log-header .bf-log-actions button:hover { color: #cdd6f4; }
+
+        .bf-log-body {
+            flex: 1; overflow-y: auto; padding: 8px 0;
+            max-height: 280px; scrollbar-width: thin;
+        }
+        .bf-log-body::-webkit-scrollbar { width: 4px; }
+        .bf-log-body::-webkit-scrollbar-thumb { background: #45475a; border-radius: 2px; }
+
+        .bf-log-line {
+            padding: 2px 14px; font-size: 11px; color: #a6adc8;
+            line-height: 1.6; border-left: 3px solid transparent;
+        }
+        .bf-log-line.info { border-left-color: #89b4fa; }
+        .bf-log-line.success { border-left-color: #a6e3a1; color: #a6e3a1; }
+        .bf-log-line.warn { border-left-color: #f9e2af; color: #f9e2af; }
+        .bf-log-line.error { border-left-color: #f38ba8; color: #f38ba8; }
+        .bf-log-line .bf-log-time { color: #585b70; margin-right: 8px; }
+
+        /* 悬浮按钮 */
+        #bf-float-btn {
+            position: fixed; bottom: 30px; right: 30px; z-index: 9999997;
+            width: 52px; height: 52px; border-radius: 50%;
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            color: #fff; font-size: 22px; border: none; cursor: pointer;
+            box-shadow: 0 4px 16px rgba(102,126,234,.5);
+            display: flex; align-items: center; justify-content: center;
+            transition: transform .2s, box-shadow .2s;
+        }
+        #bf-float-btn:hover {
+            transform: scale(1.1);
+            box-shadow: 0 6px 24px rgba(102,126,234,.6);
+        }
+        #bf-float-btn .bf-badge {
+            position: absolute; top: -4px; right: -4px;
+            background: #ef4444; color: #fff; font-size: 10px;
+            min-width: 18px; height: 18px; border-radius: 9px;
+            display: flex; align-items: center; justify-content: center;
+            font-weight: bold; padding: 0 4px;
+        }
+    `;
+    document.head.appendChild(style);
+
+    // 遮罩层
+    const overlay = document.createElement('div');
+    overlay.id = 'bf-overlay';
+    document.body.appendChild(overlay);
+
+    // 面板容器
+    const panel = document.createElement('div');
+    panel.id = 'bf-panel';
+    document.body.appendChild(panel);
+
+    // 隐藏的文件输入
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.id = 'bf-file-input';
+    fileInput.accept = '.csv,.txt';
+    document.body.appendChild(fileInput);
+
+    // 悬浮按钮
+    const floatBtn = document.createElement('button');
+    floatBtn.id = 'bf-float-btn';
+    floatBtn.innerHTML = '📋';
+    floatBtn.title = '批量添加面板';
+    document.body.appendChild(floatBtn);
+
+    floatBtn.onclick = () => openPanel();
+
+    // 后台运行日志面板
+    const logPanel = document.createElement('div');
+    logPanel.id = 'bf-log-panel';
+    logPanel.innerHTML = `
+        <div class="bf-log-header" id="bf-log-toggle">
+            <span>▶ 运行日志</span>
+            <div class="bf-log-actions">
+                <button id="bf-log-minimize" title="最小化">─</button>
+                <button id="bf-log-clear" title="清空">✕</button>
+            </div>
+        </div>
+        <div class="bf-log-body" id="bf-log-body"></div>
+    `;
+    document.body.appendChild(logPanel);
+
+    let logMinimized = false;
+
+    document.getElementById('bf-log-minimize').addEventListener('click', (e) => {
+        e.stopPropagation();
+        logMinimized = !logMinimized;
+        logPanel.classList.toggle('minimized', logMinimized);
+        document.getElementById('bf-log-minimize').textContent = logMinimized ? '□' : '─';
+    });
+
+    document.getElementById('bf-log-clear').addEventListener('click', (e) => {
+        e.stopPropagation();
+        document.getElementById('bf-log-body').innerHTML = '';
+    });
+
+    /** 向日志面板追加一条记录 */
+    function appendLog(msg, type = 'info') {
+        const body = document.getElementById('bf-log-body');
+        if (!body) return;
+        const line = document.createElement('div');
+        line.className = 'bf-log-line ' + type;
+        const now = new Date();
+        const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+            .map(n => String(n).padStart(2, '0')).join(':');
+        line.innerHTML = `<span class="bf-log-time">${time}</span>${msg}`;
+        body.appendChild(line);
+        body.scrollTop = body.scrollHeight;
+        // 自动展开
+        if (logMinimized) {
+            logMinimized = false;
+            logPanel.classList.remove('minimized');
+            document.getElementById('bf-log-minimize').textContent = '─';
+        }
+    }
+
+    /** 显示/隐藏日志面板 */
+    function showLogPanel() {
+        logPanel.classList.add('show');
+    }
+    function hideLogPanel() {
+        logPanel.classList.remove('show');
+    }
+
+    /** 更新悬浮按钮上的数字角标 */
+    function updateBadge() {
+        let badge = floatBtn.querySelector('.bf-badge');
+        if (rows.length) {
+            if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'bf-badge';
+                floatBtn.appendChild(badge);
+            }
+            badge.textContent = rows.length;
+        } else if (badge) {
+            badge.remove();
+        }
+    }
+
+    function openPanel() {
+        renderPanel();
+        panel.classList.add('show');
+        overlay.classList.add('show');
+    }
+
+    function closePanel() {
+        panel.classList.remove('show');
+        overlay.classList.remove('show');
+    }
+
+    overlay.onclick = closePanel;
+
+    /** 更新状态文字和按钮显隐 */
+    function updateUI() {
+        const statusEl = document.getElementById('bf-status');
+        if (statusEl) {
+            if (!rows.length) statusEl.textContent = '无数据';
+            else if (currentIdx >= rows.length) statusEl.textContent = `已完成 ${rows.length} 条`;
+            else statusEl.textContent = isRunning ? `执行中 ${currentIdx + 1}/${rows.length}` : `已暂停 ${currentIdx}/${rows.length}`;
+        }
+        const startBtn = document.getElementById('bf-btn-start');
+        const stopBtn = document.getElementById('bf-btn-stop');
+        if (startBtn) startBtn.style.display = isRunning ? 'none' : '';
+        if (stopBtn) stopBtn.style.display = isRunning ? '' : 'none';
+    }
+
+    /** 渲染面板内容 */
+    function renderPanel() {
+        panel.innerHTML = '';
+
+        // 头部
+        const header = document.createElement('div');
+        header.className = 'bf-header';
+        header.innerHTML = `<h3>批量添加 (${rows.length} 条)</h3><span class="bf-close" id="bf-close-btn">✕</span>`;
+        panel.appendChild(header);
+        document.getElementById('bf-close-btn').onclick = closePanel;
+
+        // 工具栏
+        const toolbar = document.createElement('div');
+        toolbar.className = 'bf-toolbar';
+        toolbar.innerHTML = `
+            <button id="bf-btn-import">📂 导入CSV</button>
+            <button id="bf-btn-export">📤 导出CSV</button>
+            <button id="bf-btn-template">📝 下载模板</button>
+            <button id="bf-btn-save">💾 保存</button>
+            <button class="bf-btn-start" id="bf-btn-start">▶ 开始</button>
+            <button class="bf-btn-stop" id="bf-btn-stop" style="display:none">⏹ 停止</button>
+            <button class="bf-btn-reset" id="bf-btn-reset">🔄 重置</button>
+            <button class="bf-btn-clear" id="bf-btn-clear">🗑 清空</button>
+            <span class="bf-status" id="bf-status">无数据</span>
+        `;
+        panel.appendChild(toolbar);
+
+        // 内容区
+        const body = document.createElement('div');
+        body.className = 'bf-body';
+
+        if (!rows.length) {
+            body.innerHTML = '<div class="bf-empty"><p>📊</p><p>暂无数据，请先导入CSV</p></div>';
+        } else {
+            const progress = document.createElement('div');
+            progress.style.cssText = 'font-weight:bold;color:#166534;margin-bottom:8px;';
+            progress.textContent = `进度: ${currentIdx}/${rows.length}`;
+            body.appendChild(progress);
+
+            const visibleFields = Object.keys(FIELD_LABELS).filter((k) => rows.some((r) => r[k]));
+            let tableHtml = '<table><thead><tr><th>#</th>';
+            visibleFields.forEach((k) => { tableHtml += `<th>${FIELD_LABELS[k]}</th>`; });
+            tableHtml += '<th>状态</th></tr></thead><tbody>';
+
+            rows.forEach((row, i) => {
+                const cls = i < currentIdx ? 'done' : i === currentIdx ? 'cur' : '';
+                tableHtml += `<tr class="${cls}"><td>${i + 1}</td>`;
+                visibleFields.forEach((k) => { tableHtml += `<td>${row[k] || '-'}</td>`; });
+                tableHtml += `<td>${i < currentIdx ? '✓' : i === currentIdx ? '▶' : ''}</td></tr>`;
+            });
+            tableHtml += '</tbody></table>';
+            body.innerHTML += tableHtml;
+        }
+        panel.appendChild(body);
+
+        updateUI();
+        updateBadge();
+
+        // 绑定事件
+        document.getElementById('bf-btn-import').onclick = () => fileInput.click();
+        document.getElementById('bf-btn-export').onclick = () => exportCSV();
+        document.getElementById('bf-btn-template').onclick = () => downloadTemplate();
+        document.getElementById('bf-btn-save').onclick = () => {
+            saveState();
+            showToast('已保存当前数据');
+        };
+        document.getElementById('bf-btn-start').onclick = () => runBatch();
+        document.getElementById('bf-btn-stop').onclick = () => {
+            stopRequested = true;
+            showToast('正在停止...');
+        };
+        document.getElementById('bf-btn-reset').onclick = () => {
+            if (confirm('确定要重置进度吗？')) {
+                currentIdx = 0;
+                saveState();
+                renderPanel();
+                showToast('已重置进度');
+            }
+        };
+        document.getElementById('bf-btn-clear').onclick = () => {
+            if (confirm('确定要清空所有数据吗？')) {
+                rows = [];
+                currentIdx = 0;
+                saveState();
+                renderPanel();
+                showToast('已清空数据');
+            }
+        };
+    }
+
+    // 文件选择处理 - 自动检测 UTF-8 / GBK 编码
+    fileInput.addEventListener('change', function (e) {
+        const file = e.target.files && e.target.files[0];
+        console.log('[批量填写] 文件选择触发', file ? file.name : '无文件');
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = function (ev) {
+            const buffer = ev.target.result;
+            const text = decodeFileText(buffer);
+            console.log('[批量填写] 文件读取完成, 长度:', text.length, '前50字符:', text.substring(0, 50));
+            try {
+                const parsed = parseCSV(text);
+                console.log('[批量填写] CSV解析完成, 行数:', parsed.length, '首行:', parsed[0]);
+                if (parsed.length) {
+                    rows = parsed;
+                    currentIdx = 0;
+                    saveState();
+                    renderPanel();
+                    showToast('成功导入 ' + parsed.length + ' 条数据');
+                } else {
+                    showToast('CSV 文件中无有效数据，请检查表头是否使用中文标签');
+                }
+            } catch (err) {
+                console.error('[批量填写] CSV解析出错:', err);
+                showToast('CSV解析出错: ' + err.message);
+            }
+        };
+        reader.onerror = function () {
+            showToast('文件读取失败');
+            console.error('[批量填写] 文件读取失败');
+        };
+        // 读为 ArrayBuffer 以便自动检测编码
+        reader.readAsArrayBuffer(file);
+        fileInput.value = '';
+    });
+
+    /** 自动检测编码并解码 ArrayBuffer（支持 UTF-8 BOM / UTF-8 / GBK） */
+    function decodeFileText(buffer) {
+        const bytes = new Uint8Array(buffer);
+        // 检查 BOM
+        if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+            return new TextDecoder('utf-8').decode(buffer);
+        }
+        // 先尝试 UTF-8（fatal 模式：遇到非法字节直接抛异常）
+        try {
+            return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+        } catch (e) {
+            // UTF-8 失败，回退到 GBK
+            console.log('[批量填写] UTF-8 解码失败，尝试 GBK 编码');
+            return new TextDecoder('gbk').decode(buffer);
+        }
+    }
+
+    /* ============================
+     *  拦截主页面"批量添加"按钮
+     * ============================ */
+    function hookBatchButton() {
+        const timer = setInterval(() => {
+            const btn = findPageButton('批量添加', true);
+            if (btn && !btn._bfHooked) {
+                btn._bfHooked = true;
+                btn.addEventListener('click', (e) => {
+                    e.stopImmediatePropagation();
+                    e.preventDefault();
+                    setTimeout(() => openPanel(), 100);
+                });
+                console.log('[批量填写] 已拦截"批量添加"按钮');
+            }
+        }, 1000);
+        setTimeout(() => clearInterval(timer), 30000);
+    }
+
+    /* ============================
+     *  启动
+     * ============================ */
+    hookBatchButton();
+    updateBadge();
+    console.log('[批量填写] 脚本已启动 - 点击右下角悬浮按钮打开面板');
+})();
